@@ -7,6 +7,15 @@ import {
 } from "@/engine/parser";
 import { RateLimitTracker } from "./rate-limit";
 
+const SEARCH_OPERATIONS = ["SearchTimeline", "SearchByRawQuery"];
+
+export function isSearchGraphqlUrl(url: string): boolean {
+  return (
+    url.includes("/graphql/") &&
+    SEARCH_OPERATIONS.some((operation) => url.includes(operation))
+  );
+}
+
 export class XInterceptor {
   private isAttached: boolean = false;
   private readonly logger = createLogger("X Interceptor");
@@ -31,9 +40,9 @@ export class XInterceptor {
           return;
         }
 
-        if (url.includes("/i/api/graphql/") && url.includes("SearchTimeline")) {
+        if (isSearchGraphqlUrl(url)) {
           this.logger.debug(
-            `Intercepted GraphQL response from SearchTimeline: ${url}`,
+            `Intercepted GraphQL response from search: ${new URL(url).pathname}`,
           );
           const status = response.status();
           const headers = response.headers();
@@ -71,12 +80,10 @@ export class XInterceptor {
           const body = await response.json();
           const tweets = parseTweetsFromResponse(body);
 
-          if (tweets.length > 0) {
-            this.onTweets(tweets);
-            this.logger.debug(
-              `Intercepted ${tweets.length} tweets from GraphQL response`,
-            );
-          }
+          this.onTweets(tweets);
+          this.logger.debug(
+            `Intercepted ${tweets.length} tweets from GraphQL response`,
+          );
         }
       } catch (error) {
         this.logger.debug(`Response intercept error (non-critical): ${error}`);

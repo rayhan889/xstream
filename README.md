@@ -99,6 +99,12 @@ Write to a file, polling every 60 seconds:
 xstream search -k "playwright" --interval 60 --output tweets.ndjson
 ```
 
+Collect every tweet posted between 11 and 15 October 2026, then exit:
+
+```sh
+xstream search -k "bagong bali" --since 2026-10-11 --until 2026-10-15
+```
+
 Show the browser window while it runs:
 
 ```sh
@@ -113,6 +119,8 @@ xstream search -k "typescript" --no-headless
 | `--auth-token <token>`   | Your X `auth_token` cookie value. Required unless `AUTH_TOKEN` is set.                                 | `AUTH_TOKEN`  |
 | `-l, --lang <code>`      | Only return tweets in this language. Two letter ISO 639 code, for example `en` or `id`.                | All languages |
 | `--interval <seconds>`   | Minimum seconds between page reloads. Minimum 2. XStream waits longer when X's rate limit requires it. | `5`           |
+| `--since <date>`         | Only tweets posted on or after this date. `YYYY-MM-DD`, UTC. Starts a backfill (see Date ranges).      | No lower bound |
+| `--until <date>`         | Only tweets posted on or before this date. `YYYY-MM-DD`, UTC, inclusive.                               | No upper bound |
 | `--max <count>`          | Stop after this many tweets.                                                                           | No limit      |
 | `--output <destination>` | `stdout` or a file path. Files are appended to, not overwritten.                                       | `stdout`      |
 | `--no-headless`          | Show the browser window.                                                                               | Headless      |
@@ -154,6 +162,16 @@ XStream writes one JSON object per line (NDJSON). Each tweet is written once per
 | `scrapedAt`      | string | Time XStream read the tweet, ISO 8601. |
 
 Tweets go to stdout. Logs and status messages go to stderr. Redirecting stdout to a file or another program gives you only tweets.
+
+## Date ranges
+
+When you pass `--since`, `--until`, or both, XStream first backfills. It scrolls the search results from newest to oldest and writes every tweet in the range. The backfill ends when X returns three empty pages in a row, or when `--max` is reached.
+
+- Both dates are UTC. `--until` includes the whole day, so `--until 2026-10-15` covers tweets up to the end of 15 October.
+- If the range is closed (`--until` is in the past), XStream exits after the backfill.
+- If the range is open (no `--until`, or `--until` is today or later), XStream then switches to the normal reload polling. It exits once `--until` has passed.
+- During the backfill, each page is written oldest first, but newer pages come before older ones. Sort the output by `postedAt` if you need strict chronological order.
+- The backfill is paced by the same rate limit as polling. Expect roughly 1,000 tweets per 15 minutes.
 
 ## Rate limits
 

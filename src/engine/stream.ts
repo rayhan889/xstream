@@ -1,14 +1,23 @@
 import { StreamConfig } from "@/schemas/stream";
 import { Tweet, TweetSink } from "@/types";
-import { Browser, BrowserContext, Page } from "playwright";
+import { Browser, BrowserContext, Page, Request, Response } from "playwright";
 import { Logger } from "tslog";
 import { createLogger } from "@/logger";
 import { launchBrowser } from "./browser";
-import { XInterceptor } from "./interceptor";
+import { XInterceptor, isSearchGraphqlUrl } from "./interceptor";
 import { RateLimitTracker } from "./rate-limit";
 
 const MAX_SEEN_IDS = 10_000;
 const JITTER_RATIO = 0.1;
+const BACKFILL_EMPTY_LIMIT = 3;
+const BACKFILL_TIMEOUT_LIMIT = 5;
+const PAGE_TIMEOUT_MS = 30_000;
+const SCROLL_STEPS = 5;
+const SCROLL_STEP_PX = 1_500;
+const SCROLL_STEP_PAUSE_MS = 150;
+
+const toEpochSeconds = (date: Date): number =>
+  Math.floor(date.getTime() / 1000);
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -37,6 +46,7 @@ export class XStreamer {
   private emittedCount = 0;
   private readonly rateLimit = new RateLimitTracker();
   private readonly minIntervalMs: number;
+  private pageWaiter: ((emitted: number | null) => void) | null = null;
 
   constructor(streamConfig: StreamConfig, sink: TweetSink) {
     this.streamConfig = streamConfig;
@@ -51,6 +61,7 @@ export class XStreamer {
 
   public stop(): void {
     this.abortController.abort();
+    this.pageWaiter?.(null);
   }
 
   public async start(): Promise<void> {
@@ -66,10 +77,7 @@ export class XStreamer {
         this.interceptor.attach(this.page);
       }
 
-      const searchUrl = this.buildSearchUrl(
-        this.streamConfig.keywords,
-        this.streamConfig.lang,
-      );
+      const searchUrl = this.buildSearchUrl();
 
       this.logger.info(`Navigating to search URL: ${searchUrl}`);
       const timelineResponse = this.waitForSearchTimeline(this.page);
@@ -93,7 +101,11 @@ export class XStreamer {
 
       this.logger.info("Tweet feed detected. Streaming tweets...");
 
-      await this.pollLoop(this.page);
+      if (this.hasRange()) await this.backfill(this.page);
+
+      if (!this.abortController.signal.aborted && this.isLiveWindowOpen()) {
+        await this.pollLoop(this.page);
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.logger.error(`Error during streaming: ${message}`);
@@ -116,8 +128,152 @@ export class XStreamer {
       await sleep(delay, signal);
       if (signal.aborted) break;
 
+      if (!this.isLiveWindowOpen()) {
+        this.logger.info("Reached the end of the --until window. Stopping.");
+        break;
+      }
+
       await this.reloadPage(page);
     }
+  }
+
+  private async backfill(page: Page): Promise<void> {
+    const signal = this.abortController.signal;
+    let emptyStreak = 0;
+    let timeoutStreak = 0;
+
+    this.logger.info("Backfilling tweets in the requested date range...");
+    const stopTrace = this.traceGraphql(page);
+
+    while (!signal.aborted) {
+      await sleep(this.nextDelay(), signal);
+      if (signal.aborted) break;
+
+      const nextPage = this.awaitNextPage(PAGE_TIMEOUT_MS);
+      await this.scrollFeed(page);
+      const emitted = await nextPage;
+      if (signal.aborted) break;
+
+      if (emitted === null) {
+        timeoutStreak++;
+      } else if (emitted === 0) {
+        emptyStreak++;
+      } else {
+        emptyStreak = 0;
+        timeoutStreak = 0;
+      }
+
+      if (emptyStreak >= BACKFILL_EMPTY_LIMIT) {
+        this.logger.info(
+          `Backfill complete: ${this.emittedCount} tweets emitted.`,
+        );
+        break;
+      }
+
+      if (timeoutStreak >= BACKFILL_TIMEOUT_LIMIT) {
+        this.logger.warn(
+          `Backfill ended early after ${timeoutStreak} pages without a response: ${this.emittedCount} tweets emitted.`,
+        );
+        break;
+      }
+    }
+
+    stopTrace();
+  }
+
+  private async scrollFeed(page: Page): Promise<void> {
+    const readPosition = () =>
+      page.evaluate(() => ({
+        width: window.innerWidth,
+        height: window.innerHeight,
+        scrollY: Math.round(window.scrollY),
+        scrollHeight: document.documentElement.scrollHeight,
+        cells: document.querySelectorAll('[data-testid="cellInnerDiv"]').length,
+      }));
+
+    const before = await readPosition();
+    await page.mouse.move(
+      Math.round(before.width / 2),
+      Math.round(before.height / 2),
+    );
+
+    for (let step = 0; step < SCROLL_STEPS; step++) {
+      await page.mouse.wheel(0, SCROLL_STEP_PX);
+      await page.waitForTimeout(SCROLL_STEP_PAUSE_MS);
+    }
+
+    const after = await readPosition();
+    this.logger.debug(
+      `Scrolled feed: scrollY ${before.scrollY} -> ${after.scrollY}, scrollHeight ${before.scrollHeight} -> ${after.scrollHeight}, cells ${before.cells} -> ${after.cells}`,
+    );
+  }
+
+  private traceGraphql(page: Page): () => void {
+    const isGraphqlCall = (request: Request): boolean =>
+      ["xhr", "fetch"].includes(request.resourceType()) &&
+      request.url().includes("/graphql/");
+
+    const describe = (url: string): string => {
+      const { host, pathname } = new URL(url);
+      return `${host}${pathname}`;
+    };
+
+    const onRequest = (request: Request): void => {
+      if (!isGraphqlCall(request)) return;
+      this.logger.debug(
+        `GraphQL request: ${request.method()} ${describe(request.url())}`,
+      );
+    };
+
+    const onResponse = (response: Response): void => {
+      if (!isGraphqlCall(response.request())) return;
+      this.logger.debug(
+        `GraphQL response: ${response.status()} ${describe(response.url())}`,
+      );
+    };
+
+    page.on("request", onRequest);
+    page.on("response", onResponse);
+
+    return () => {
+      page.off("request", onRequest);
+      page.off("response", onResponse);
+    };
+  }
+
+  private awaitNextPage(timeoutMs: number): Promise<number | null> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pageWaiter = null;
+        resolve(null);
+      }, timeoutMs);
+
+      this.pageWaiter = (emitted) => {
+        clearTimeout(timer);
+        this.pageWaiter = null;
+        resolve(emitted);
+      };
+    });
+  }
+
+  private hasRange(): boolean {
+    const { since, until } = this.streamConfig;
+    return since !== undefined || until !== undefined;
+  }
+
+  private isLiveWindowOpen(): boolean {
+    const { until } = this.streamConfig;
+    return until === undefined || Date.now() < until.getTime();
+  }
+
+  private isInRange(tweet: Tweet): boolean {
+    const { since, until } = this.streamConfig;
+    const postedAt = new Date(tweet.postedAt).getTime();
+    if (Number.isNaN(postedAt)) return true;
+    return (
+      (since === undefined || postedAt >= since.getTime()) &&
+      (until === undefined || postedAt < until.getTime())
+    );
   }
 
   private nextDelay(): number {
@@ -147,10 +303,7 @@ export class XStreamer {
           const isSearchDocument =
             response.request().resourceType() === "document" &&
             new URL(url).pathname === "/search";
-          return (
-            isSearchDocument ||
-            (url.includes("/graphql/") && url.includes("SearchTimeline"))
-          );
+          return isSearchDocument || isSearchGraphqlUrl(url);
         },
         { timeout: 30000 },
       )
@@ -175,26 +328,27 @@ export class XStreamer {
           new Date(a.postedAt).getTime() - new Date(b.postedAt).getTime(),
       );
 
+    let emitted = 0;
+
     for (const tweet of fresh) {
-      if (
-        this.streamConfig.max !== undefined &&
-        this.emittedCount >= this.streamConfig.max
-      ) {
-        this.stop();
-        return;
-      }
+      if (this.isMaxReached()) break;
 
       this.rememberSeen(tweet.id);
+      if (!this.isInRange(tweet)) continue;
+
       this.sink.write(tweet);
       this.emittedCount++;
+      emitted++;
     }
 
-    if (
-      this.streamConfig.max !== undefined &&
-      this.emittedCount >= this.streamConfig.max
-    ) {
-      this.stop();
-    }
+    if (this.isMaxReached()) this.stop();
+
+    this.pageWaiter?.(emitted);
+  }
+
+  private isMaxReached(): boolean {
+    const { max } = this.streamConfig;
+    return max !== undefined && this.emittedCount >= max;
   }
 
   private rememberSeen(id: string): void {
@@ -205,8 +359,16 @@ export class XStreamer {
     this.seenIds.add(id);
   }
 
-  private buildSearchUrl(keywords: string, lang?: string): string {
-    const query = lang ? `${keywords} lang:${lang}` : keywords;
+  private buildSearchUrl(): string {
+    const { keywords, lang, since, until } = this.streamConfig;
+    const query = [
+      keywords,
+      lang && `lang:${lang}`,
+      since && `since_time:${toEpochSeconds(since)}`,
+      until && `until_time:${toEpochSeconds(until)}`,
+    ]
+      .filter(Boolean)
+      .join(" ");
     const encoded = encodeURIComponent(query);
     return `https://x.com/search?q=${encoded}&src=typed_query&f=live`;
   }
