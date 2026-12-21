@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/rayhan889/xstream/compare/v0.1.3...v0.2.0) (2026-12-21)
+
+
+### Features
+
+* date range backfill ([dd7ad94](https://github.com/rayhan889/xstream/commit/dd7ad945c7e67e072aa25b50fd3bd58c4ad6e65b))
+* date range backfill ([ba19988](https://github.com/rayhan889/xstream/commit/ba1998805ed09adf63aabf3f523c437d3bce8f2d))
+
 ## [0.1.3](https://github.com/rayhan889/xstream/compare/v0.1.2...v0.1.3) (2026-11-20)
 
 
